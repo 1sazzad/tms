@@ -98,11 +98,11 @@ _CONFLICT = (
 )
 
 
-def classify_policy_question(user_text: str) -> PolicyAnswer:
+def classify_policy_question(user_text: str, *, language_hint: Language | None = None) -> PolicyAnswer:
     if not isinstance(user_text, str):
         raise ValidationError("Policy question must be text")
     normalized = _words(user_text)
-    bangla = any(
+    bangla = language_hint == "bn" or any(
         "\u0980" <= character <= "\u09ff" and category(character).startswith("L")
         for character in normalized
     )

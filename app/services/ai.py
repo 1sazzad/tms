@@ -52,7 +52,8 @@ class AIService:
         self._history_byte_limit = config.AI_MAX_CONTEXT_TOKENS
 
     async def generate_reply(
-        self, conversation_id: int, user_message: MessageCreateBody
+        self, conversation_id: int, user_message: MessageCreateBody,
+        *, language_hint: Language | None = None,
     ) -> AITurnResult:
         if type(conversation_id) is not int or not 1 <= conversation_id <= SQLITE_MAX_ID:
             raise ValidationError("Invalid conversation ID")
@@ -65,7 +66,7 @@ class AIService:
         worker = None
         try:
             worker = loop.run_in_executor(
-                None, self._prepare_turn, conversation_id, user_message.content
+                None, self._prepare_turn, conversation_id, user_message.content, language_hint
             )
             user_message_id, history, routing, sources = await asyncio.shield(worker)
             if routing.route == "greeting":
@@ -90,7 +91,7 @@ class AIService:
                 _turn_slot.release()
 
     def _prepare_turn(
-        self, conversation_id: int, content: str
+        self, conversation_id: int, content: str, language_hint: Language | None
     ) -> tuple[int, tuple[HistoryMessage, ...], PolicyAnswer, tuple[tuple[int, int], ...]]:
         with self._session_factory() as db:
             user_message_id = message.create_ai_user_message(
@@ -104,7 +105,7 @@ class AIService:
                 byte_limit=self._history_byte_limit,
             )
         current = history[-1].content
-        routing = policy_answer.classify_policy_question(current)
+        routing = policy_answer.classify_policy_question(current, language_hint=language_hint)
         with self._session_factory() as db:
             try:
                 matches = knowledge_retrieval.search_knowledge(db, current)
