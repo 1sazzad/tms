@@ -1,7 +1,7 @@
 from sqlalchemy.orm import Session
 
+from app.core.time import utc_now
 from app.models.conversation import Conversation
-from app.models.customer import utc_now
 
 
 def create_conversation(

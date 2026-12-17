@@ -1,8 +1,8 @@
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.time import utc_now
 from app.models.call import Call
-from app.models.customer import utc_now
 
 
 def create_call(
