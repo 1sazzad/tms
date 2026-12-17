@@ -1,14 +1,34 @@
 from collections.abc import Generator
+from pathlib import Path
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 import app.models
+from app.db import session
 from app.db.base import Base
 from app.db.session import enable_foreign_keys
+
+
+@pytest.fixture
+def migrated_engine(tmp_path, monkeypatch) -> Generator[Engine, None, None]:
+    path = (tmp_path / "migrated.db").as_posix()
+    engine = create_engine(f"sqlite:///{path}")
+    event.listen(engine, "connect", enable_foreign_keys)
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "migrations"))
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(session, "engine", engine)
+            command.upgrade(config, "head")
+        yield engine
+    finally:
+        engine.dispose()
 
 
 @pytest.fixture

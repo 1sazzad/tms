@@ -8,7 +8,7 @@
 | Version | 1.0 |
 | Reference | SRS v1.0 |
 | Phase | 02 — System Architecture and Technology Stack Selection |
-| Status | Architecture approved; technical validation pending |
+| Status | Architecture approved. Phase 09 knowledge implementation and evaluation recorded. |
 | Development budget | $0 target |
 | Initial concurrency | One conversation |
 
@@ -98,8 +98,9 @@ The system adopts a modular monolith architecture with hybrid AI inference and l
 | Database | SQLite |
 | ORM | SQLAlchemy 2.x |
 | Database migrations | Alembic |
-| Async database driver | aiosqlite |
-| Knowledge retrieval | SQLite FTS5 |
+| Database driver | Synchronous SQLite via Python `sqlite3` |
+| Knowledge retrieval | SQLite FTS5 with BM25 ranking for audit |
+| Business policy answers | Deterministic templates backed by approved structured facts |
 | File storage | Local filesystem |
 | Authentication | JWT |
 | Password hashing | Argon2id |
@@ -115,19 +116,15 @@ AI model selections are provisional until benchmarking is completed.
 
 ### 6.1 Hybrid Inference Strategy
 
-Cloud inference is the primary strategy. Local inference provides limited fallback capability when the cloud provider is unavailable or its usage limits are reached.
+For permitted inference, Gemini is the primary provider when cloud inference is explicitly enabled. Ollama serves local inference and eligible cloud-to-local fallback. The shared Phase 09 reply service permits provider inference only for recognized greetings.
 
     User Input
         |
-    AI Orchestration
-        |
-    Cloud LLM
-        |
-    Failure or Unavailability?
-        |
-    Local LLM Fallback
-        |
-    Response
+    Shared Reply Service
+        |-- FTS5 lookup → source IDs for audit
+        |-- Policy question → approved SQLite facts → deterministic reply
+        |-- Unsupported or unclear request → local clarification or insufficiency reply
+        |-- Recognized greeting → fixed prompt → Gemini or Ollama
 
 ### 6.2 Resource Management
 
@@ -137,6 +134,8 @@ Cloud inference is the primary strategy. Local inference provides limited fallba
 - Avoid blocking the asynchronous event loop with CPU-intensive inference.
 - Benchmark latency, memory consumption and response quality.
 - Validate business tool arguments independently of model output.
+
+Business-policy replies use the approval resolver and bypass both providers. The inference context for a greeting contains a fixed prompt and trusted instructions. It excludes raw customer text, stored history, and retrieved document content.
 
 ## 7. Voice and Calling Architecture
 
@@ -180,7 +179,7 @@ Traditional mobile and landline calling is deferred because it generally require
 
 ## 8. Database and Storage Architecture
 
-SQLite is the primary persistent database. SQLAlchemy provides the ORM layer, and Alembic manages schema migrations.
+SQLite is the primary persistent database. SQLAlchemy uses synchronous sessions, and Alembic manages schema migrations. The async reply service runs database work off the event loop.
 
 ### 8.1 Preliminary Entities
 
@@ -195,7 +194,9 @@ SQLite is the primary persistent database. SQLAlchemy provides the ORM layer, an
 | Appointments | Appointment management |
 | Products | Product and service information |
 | Orders | Order management |
-| Knowledge Documents | Business knowledge |
+| Knowledge Documents and Chunks | Source text, document version identity, and ordered FTS5 content |
+| Knowledge Approvals | Review fingerprint, version binding, and explicit revocation |
+| Knowledge Facts | Typed policy values attached to an approval |
 | Audit Logs | Important system activities |
 
 ### 8.2 Storage Policies
@@ -204,13 +205,17 @@ SQLite is the primary persistent database. SQLAlchemy provides the ORM layer, an
 - Enable foreign key enforcement.
 - Use transactions for business operations.
 - Store temporary session state in memory.
-- Store documents in the local filesystem.
+- Store ingested knowledge text and chunks in SQLite. Local filesystem storage remains available for other files.
 - Disable raw audio recording by default.
 - Implement data retention and deletion policies.
 - Maintain database backups.
 - Consider PostgreSQL when scalability requirements justify migration.
 
-Detailed database schema design is deferred to the database development phase.
+### 8.3 Approved knowledge and retrieval
+
+The external-content FTS5 index uses the `unicode61` tokenizer. SQLite triggers synchronize index entries with chunk writes and cascade deletion. Search binds quoted literal terms as parameters and ranks by BM25, then chunk ID. Match IDs support audit. The policy-answer path draws its values from approved facts.
+
+An approval binds the reviewed title and content by SHA-256 fingerprint and records the exact document version. A replacement rotates the version and revokes previous approvals atomically, even for identical text. The fact resolver verifies provenance, returns no fact when approvals are absent or stale, and refuses conflicting verified values. Policy resolution and assistant-message persistence share the same SQLite write transaction. See [Phase 09](phase-09.md) for limits and evaluation results.
 
 ## 9. API and Communication Architecture
 
@@ -240,7 +245,7 @@ Base path: `/api/v1`
 | /appointments | Appointment management |
 | /products | Product information |
 | /orders | Order management |
-| /knowledge | Knowledge management |
+| /knowledge | Planned knowledge management. Phase 09 uses local internal services. |
 | /health | Application health |
 
 ### 9.3 WebSocket Events
@@ -277,6 +282,10 @@ Endpoint contracts and event schemas will be finalized during implementation.
 - Sensitive data redaction in application logs.
 - Explicit authorization for business tool execution.
 - Customer consent and privacy protection.
+
+Phase 09 requires a trusted local operator to review each document version and explicitly approve typed policy facts. Restrict approval calls and SQLite write access to trusted operators. The existing loopback boundary does not authenticate operators, and Phase 09 exposes no approval endpoint.
+
+The Phase 09 injection remediation keeps raw documents out of provider requests and renders supported policy values in application code. Conservative intent matching routes ambiguous or unrecognized input to a local safe response. Free-form RAG is deferred. For permitted greetings, Ollama security preflight verifies local-only operation before dispatch, and Gemini retains explicit cloud opt-in.
 
 ## 11. Deployment Architecture
 

@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -102,18 +104,22 @@ def create_assistant_reply(
     db: Session,
     *,
     conversation_id: int,
-    content: str,
+    content: str | Callable[[Session], str],
     expected_history: tuple[message_repo.HistoryMessage, ...],
     byte_limit: int,
 ) -> int:
     with db.begin():
-        if not content.strip():
+        if isinstance(content, str) and not content.strip():
             raise ValidationError("Message content cannot be empty")
         _reserve_write_transaction(db)
         _require_active_conversation(db, conversation_id)
         history = message_repo.get_context_history(db, conversation_id, byte_limit=byte_limit)
         if not history or history != expected_history or history[-1].role != "user":
             raise ConflictError("Conversation history changed during inference")
+        if callable(content):
+            content = content(db)
+            if not content.strip():
+                raise ValidationError("Message content cannot be empty")
         reply = message_repo.create_message(
             db, conversation_id=conversation_id, role="assistant", content=content
         )

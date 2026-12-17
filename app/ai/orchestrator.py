@@ -41,10 +41,25 @@ def _failure_category(error: Exception) -> str:
 
 
 class AIOrchestrator:
-    def __init__(self, settings: Settings, *, gemini: LLMProvider, ollama: LLMProvider) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        gemini: LLMProvider,
+        ollama: LLMProvider,
+        allow_fallback: bool = True,
+    ) -> None:
         self._settings = settings
         self._gemini = gemini
         self._ollama = ollama
+        self._allow_fallback = allow_fallback
+
+    def fits_context(self, request: LLMRequest) -> bool:
+        settings = self._settings
+        reserved_output = settings.OLLAMA_MAX_OUTPUT_TOKENS
+        if settings.AI_CLOUD_ENABLED:
+            reserved_output = max(reserved_output, settings.GEMINI_MAX_OUTPUT_TOKENS)
+        return _estimate_context_tokens(request) + reserved_output <= settings.AI_MAX_CONTEXT_TOKENS
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
         if not _inference_slot.acquire(blocking=False):
@@ -59,10 +74,7 @@ class AIOrchestrator:
     async def _generate(self, request: LLMRequest) -> LLMResponse:
         settings = self._settings
         cloud_enabled = settings.AI_CLOUD_ENABLED
-        reserved_output = settings.OLLAMA_MAX_OUTPUT_TOKENS
-        if cloud_enabled:
-            reserved_output = max(reserved_output, settings.GEMINI_MAX_OUTPUT_TOKENS)
-        if _estimate_context_tokens(request) + reserved_output > settings.AI_MAX_CONTEXT_TOKENS:
+        if not self.fits_context(request):
             logger.info("Inference rejected category=context_limit")
             raise LLMContextLimitError("Request exceeds the estimated inference context budget")
 
@@ -75,6 +87,8 @@ class AIOrchestrator:
                     try:
                         response = await self._attempt("gemini", self._gemini, request)
                     except _fallback_errors as error:
+                        if not self._allow_fallback:
+                            raise
                         if loop.time() >= deadline_at:
                             raise TimeoutError from None
                         logger.info(

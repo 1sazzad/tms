@@ -6,7 +6,7 @@ import zlib
 import httpx
 import pytest
 
-from app.ai.exceptions import LLMConfigurationError, LLMInvalidResponseError, LLMTimeoutError
+from app.ai.exceptions import LLMInvalidResponseError, LLMTimeoutError
 from app.ai.orchestrator import AIOrchestrator
 from app.ai.providers.gemini import GeminiProvider
 from app.ai.providers.ollama import OllamaProvider
@@ -162,7 +162,7 @@ def test_ollama_verification_responses_share_limit(verification_path):
         return httpx.Response(200, json={"cloud": {"disabled": True, "source": "env"}})
 
     provider = OllamaProvider(settings_for(), transport=httpx.MockTransport(respond))
-    with pytest.raises(LLMConfigurationError, match="local-only verification failed"):
+    with pytest.raises(LLMInvalidResponseError):
         asyncio.run(provider.generate(REQUEST))
     assert paths[-1] == verification_path
     assert "/api/chat" not in paths

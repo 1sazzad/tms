@@ -11,6 +11,10 @@ def test_database_schema(test_engine: Engine):
         "conversations",
         "messages",
         "calls",
+        "knowledge_documents",
+        "knowledge_chunks",
+        "knowledge_approvals",
+        "knowledge_facts",
     }
 
 

@@ -8,6 +8,7 @@ from starlette.exceptions import HTTPException
 
 from app.ai.exceptions import (
     LLMBusyError,
+    LLMConfigurationError,
     LLMContextLimitError,
     LLMInvalidResponseError,
     LLMRateLimitError,
@@ -41,6 +42,8 @@ async def handle_chat_error(request: Request, exc: Exception) -> JSONResponse:
             code, detail = 503, "Inference temporarily unavailable"
         case LLMTimeoutError():
             code, detail = 504, "Inference timed out"
+        case LLMConfigurationError():
+            code, detail = 500, "Internal server error"
         case _:
             return await handle_unexpected_error(request, exc)
 

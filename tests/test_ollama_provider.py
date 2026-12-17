@@ -227,21 +227,22 @@ def unexpected_chat(request):
 
 
 @pytest.mark.parametrize(
-    ("status", "payload"),
+    ("status", "payload", "error"),
     [
-        (200, {"cloud": {"disabled": False, "source": "none"}}),
-        (200, {"cloud": {"disabled": True, "source": "config"}}),
-        (200, {"cloud": {"disabled": "true", "source": "env"}}),
-        (200, {"cloud": {"disabled": True, "source": "unknown"}}),
-        (200, {"cloud": {"disabled": True}}),
-        (200, {"disabled": True, "source": "env"}),
-        (200, []),
-        (307, LOCAL_RUNTIME),
-        (404, LOCAL_RUNTIME),
-        (503, LOCAL_RUNTIME),
+        (200, {"cloud": {"disabled": False, "source": "none"}}, LLMConfigurationError),
+        (200, {"cloud": {"disabled": True, "source": "config"}}, LLMConfigurationError),
+        (200, {"cloud": {"disabled": "true", "source": "env"}}, LLMConfigurationError),
+        (200, {"cloud": {"disabled": True, "source": "unknown"}}, LLMConfigurationError),
+        (200, {"cloud": {"disabled": True}}, LLMConfigurationError),
+        (200, {"disabled": True, "source": "env"}, LLMConfigurationError),
+        (200, [], LLMInvalidResponseError),
+        (307, LOCAL_RUNTIME, LLMConfigurationError),
+        (404, LOCAL_RUNTIME, LLMConfigurationError),
+        (503, LOCAL_RUNTIME, LLMUnavailableError),
+        (504, LOCAL_RUNTIME, LLMTimeoutError),
     ],
 )
-def test_unverified_cloud_status_never_sends_prompt(status, payload, monkeypatch, caplog):
+def test_unverified_cloud_status_never_sends_prompt(status, payload, error, monkeypatch, caplog):
     monkeypatch.setenv("OLLAMA_NO_CLOUD", "1")
     caplog.set_level(logging.DEBUG)
     requests = []
@@ -254,7 +255,7 @@ def test_unverified_cloud_status_never_sends_prompt(status, payload, monkeypatch
             extensions={"reason_phrase": REPLY.encode()},
         )
 
-    with pytest.raises(LLMConfigurationError) as caught:
+    with pytest.raises(error) as caught:
         asyncio.run(provider_for(unexpected_chat, preflight=preflight).generate(REQUEST))
     assert requests == ["/api/status"]
     for value in (KEY, PROMPT, REPLY):
@@ -262,25 +263,41 @@ def test_unverified_cloud_status_never_sends_prompt(status, payload, monkeypatch
         assert value not in caplog.text
 
 
-@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ReadTimeout])
-def test_unreachable_status_is_terminal_and_sanitized(error):
-    def preflight(request):
-        raise error(f"{KEY} {PROMPT}", request=request)
-
-    with pytest.raises(LLMConfigurationError, match="local-only verification failed") as caught:
-        asyncio.run(provider_for(unexpected_chat, preflight=preflight).generate(REQUEST))
-    assert caught.value.__context__ is None
-
-
-def test_ambiguous_status_fields_never_send_prompt():
+@pytest.mark.parametrize(
+    ("transport_error", "provider_error", "category"),
+    [
+        (httpx.ConnectError, LLMUnavailableError, "unavailable"),
+        (httpx.ReadTimeout, LLMTimeoutError, "timeout"),
+    ],
+)
+def test_unreachable_status_is_terminal_and_sanitized(
+    transport_error, provider_error, category, caplog
+):
     def preflight(request):
         assert request.url.path == "/api/status"
-        return httpx.Response(
-            200, content=b'{"cloud":{"disabled":false,"disabled":true,"source":"env"}}'
-        )
+        raise transport_error(f"{KEY} {PROMPT}", request=request)
 
-    with pytest.raises(LLMConfigurationError):
+    with pytest.raises(provider_error) as caught:
         asyncio.run(provider_for(unexpected_chat, preflight=preflight).generate(REQUEST))
+    assert caught.value.__context__ is None
+    assert f"stage=security_preflight category={category}" in caplog.text
+    for value in (KEY, PROMPT):
+        assert value not in str(caught.value)
+        assert value not in caplog.text
+
+
+@pytest.mark.parametrize("content", [
+    b'{"cloud":{"disabled":false,"disabled":true,"source":"env"}}',
+    b'{"cloud": invalid',
+])
+def test_malformed_status_never_sends_prompt(content):
+    def preflight(request):
+        assert request.url.path == "/api/status"
+        return httpx.Response(200, content=content)
+
+    with pytest.raises(LLMInvalidResponseError, match="malformed verification metadata") as caught:
+        asyncio.run(provider_for(unexpected_chat, preflight=preflight).generate(REQUEST))
+    assert caught.value.__context__ is None
 
 
 def test_verification_deadline_is_terminal():
@@ -288,7 +305,7 @@ def test_verification_deadline_is_terminal():
         await asyncio.Future()
 
     provider = provider_for(unexpected_chat, preflight=preflight, OLLAMA_TIMEOUT_SECONDS=0.03)
-    with pytest.raises(LLMConfigurationError, match="local-only verification failed"):
+    with pytest.raises(LLMTimeoutError):
         asyncio.run(provider.generate(REQUEST))
 
 

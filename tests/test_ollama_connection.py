@@ -6,7 +6,7 @@ import h11
 import httpx
 import pytest
 
-from app.ai.exceptions import LLMConfigurationError
+from app.ai.exceptions import LLMConfigurationError, LLMUnavailableError
 from app.ai.providers.ollama import OllamaProvider
 from app.ai.types import LLMMessage, LLMRequest, LLMResponse
 from app.core.config import Settings
@@ -134,11 +134,7 @@ def test_ollama_does_not_reconnect_after_verification_response_closes(close_afte
         server = LoopbackServer(close_after=close_after)
         await server.start()
         try:
-            reason = (
-                "local-only verification failed" if close_after == STATUS
-                else "verification connection"
-            )
-            with pytest.raises(LLMConfigurationError, match=reason):
+            with pytest.raises(LLMUnavailableError, match="verification connection"):
                 await provider_for(server).generate(REQUEST)
             await asyncio.wait_for(server.disconnected.wait(), timeout=5)
             expected = [STATUS] if close_after == STATUS else [STATUS, SHOW]
@@ -165,7 +161,7 @@ def test_replacement_listener_receives_no_prompt():
         original = LoopbackServer(close_after=SHOW, before_response=replace_before_model_response)
         await original.start()
         try:
-            with pytest.raises(LLMConfigurationError, match="verification connection"):
+            with pytest.raises(LLMUnavailableError, match="verification connection"):
                 await provider_for(original).generate(REQUEST)
             assert replaced.is_set()
             # Confirm the replacement accepts traffic. Its only request must

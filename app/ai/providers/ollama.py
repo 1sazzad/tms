@@ -84,6 +84,10 @@ async def _verify_local_runtime(client: httpx.AsyncClient, base_url: str, model:
 
 
 def _verification_object(response: httpx.Response) -> dict:
+    _check_status(response, preflight=True)
+    if response.status_code != 200:
+        return {}
+
     def unique_fields(pairs: list[tuple[str, object]]) -> dict:
         fields = dict(pairs)
         if len(fields) != len(pairs):
@@ -93,8 +97,11 @@ def _verification_object(response: httpx.Response) -> dict:
     try:
         payload = json.loads(response.content, object_pairs_hook=unique_fields)
     except (ValueError, RecursionError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
+        pass
+    else:
+        if isinstance(payload, dict):
+            return payload
+    raise LLMInvalidResponseError("Ollama returned malformed verification metadata")
 
 
 def _chat_messages(request: LLMRequest) -> list[dict[str, str]]:
@@ -110,20 +117,23 @@ def _chat_messages(request: LLMRequest) -> list[dict[str, str]]:
     return messages
 
 
-def _check_status(response: httpx.Response) -> None:
+def _check_status(response: httpx.Response, *, preflight: bool = False) -> None:
     status = response.status_code
     if response.is_success:
+        return
+    if status in (408, 504):
+        raise LLMTimeoutError("Ollama inference timed out")
+    if status >= 500 or status == 499:
+        raise LLMUnavailableError("Ollama is unavailable")
+    if preflight:
+        # Other statuses cannot establish trust and are rejected by the security checks.
         return
     if status in (401, 403):
         raise LLMAuthenticationError("Ollama access was denied")
     if status == 429:
         raise LLMRateLimitError("Ollama rejected the request due to usage limits")
-    if status in (408, 504):
-        raise LLMTimeoutError("Ollama inference timed out")
     if status == 404:
         raise LLMUnavailableError("Ollama model or chat endpoint is unavailable")
-    if status >= 500 or status == 499:
-        raise LLMUnavailableError("Ollama is unavailable")
     raise LLMInvalidResponseError("Ollama returned an unexpected HTTP status")
 
 

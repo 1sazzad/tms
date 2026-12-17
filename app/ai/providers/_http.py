@@ -16,6 +16,13 @@ from app.ai.exceptions import (
 
 _in_provider_request = ContextVar("in_provider_request", default=False)
 _MAX_RESPONSE_BYTES = 1024 * 1024
+logger = logging.getLogger(__name__)
+_failure_categories = {
+    LLMConfigurationError: "configuration",
+    LLMInvalidResponseError: "invalid_response",
+    LLMTimeoutError: "timeout",
+    LLMUnavailableError: "unavailable",
+}
 
 
 def _allow_http_log(_record: logging.LogRecord) -> bool:
@@ -61,23 +68,29 @@ async def post_json(
     except (TimeoutError, httpx.TimeoutException, httpcore.TimeoutException):
         error = LLMTimeoutError(f"{provider} inference timed out")
     except httpcore.ConnectionNotAvailable:
-        error = LLMConfigurationError(f"{provider} verification connection is unavailable")
+        error = LLMUnavailableError(f"{provider} verification connection is unavailable")
     except (httpx.ProtocolError, httpcore.ProtocolError):
         error = LLMInvalidResponseError(f"{provider} returned an HTTP protocol error")
     except (httpx.DecodingError, zlib.error):
         error = LLMInvalidResponseError(f"{provider} returned an unreadable response")
-    except LLMInvalidResponseError as exc:
+    except (LLMConfigurationError, LLMInvalidResponseError, LLMTimeoutError, LLMUnavailableError) as exc:
         error = exc
     except UnicodeEncodeError:
         error = LLMInvalidResponseError(f"{provider} requires valid Unicode text")
-    except (httpx.RequestError, httpx.InvalidURL, httpcore.NetworkError) as exc:
-        if isinstance(exc, httpx.InvalidURL) and not verification_pending:
+    except httpx.InvalidURL:
+        if not verification_pending:
             raise
+        error = LLMConfigurationError(f"{provider} verification URL is invalid")
+    except (httpx.RequestError, httpcore.NetworkError):
         error = LLMUnavailableError(f"{provider} could not be reached")
     finally:
         _in_provider_request.reset(log_token)
-    if verification_pending:
-        raise LLMConfigurationError(f"{provider} local-only verification failed")
+    logger.warning(
+        "Provider request failed provider=%s stage=%s category=%s",
+        provider,
+        "security_preflight" if verification_pending else "inference",
+        _failure_categories.get(type(error), "unexpected"),
+    )
     raise error
 
 

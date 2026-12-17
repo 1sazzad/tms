@@ -9,6 +9,9 @@ GeminiModelName = Annotated[
     str, StringConstraints(strip_whitespace=True, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
 ]
 InferenceTimeout = Annotated[float, Field(gt=0, le=120)]
+DEFAULT_KNOWLEDGE_CHUNK_SIZE = 1_000
+DEFAULT_KNOWLEDGE_CHUNK_OVERLAP = 150
+MAX_KNOWLEDGE_TOP_K = 10
 
 
 class Settings(BaseSettings):
@@ -16,6 +19,11 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
     DEBUG: bool = False
     DATABASE_URL: str = "sqlite:///./data/tms.db"
+
+    KNOWLEDGE_MAX_DOCUMENT_CHARS: int = Field(default=100_000, ge=1, le=1_000_000)
+    KNOWLEDGE_CHUNK_SIZE: int = Field(default=DEFAULT_KNOWLEDGE_CHUNK_SIZE, ge=1)
+    KNOWLEDGE_CHUNK_OVERLAP: int = Field(default=DEFAULT_KNOWLEDGE_CHUNK_OVERLAP, ge=0)
+    KNOWLEDGE_TOP_K: int = Field(default=3, ge=1, le=MAX_KNOWLEDGE_TOP_K)
 
     AI_CLOUD_ENABLED: bool = False
     GEMINI_API_KEY: SecretStr | None = Field(default=None, exclude=True, repr=False)
@@ -34,6 +42,14 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         hide_input_in_errors=True,
     )
+
+    @field_validator("KNOWLEDGE_CHUNK_OVERLAP")
+    @classmethod
+    def validate_knowledge_chunk_overlap(cls, overlap: int, info: ValidationInfo) -> int:
+        size = info.data.get("KNOWLEDGE_CHUNK_SIZE")
+        if size is not None and overlap > size // 2:
+            raise ValueError("Knowledge chunk overlap must not exceed half the chunk size")
+        return overlap
 
     @field_validator("GEMINI_API_KEY")
     @classmethod
