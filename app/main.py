@@ -4,6 +4,7 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
 from app.api.calls import router as calls_router
+from app.api.chat import router as chat_router
 from app.api.conversations import router as conversations_router
 from app.api.customers import router as customers_router
 from app.api.exception_handlers import handle_service_error, handle_unexpected_error
@@ -45,5 +46,6 @@ app.add_exception_handler(Exception, handle_unexpected_error)
 app.include_router(health_router)
 app.include_router(customers_router, prefix="/api/v1")
 app.include_router(conversations_router, prefix="/api/v1")
+app.include_router(chat_router, prefix="/api/v1")
 app.include_router(messages_router, prefix="/api/v1")
 app.include_router(calls_router, prefix="/api/v1")

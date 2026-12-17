@@ -2,8 +2,18 @@ import logging
 import traceback
 
 from fastapi import Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
 
+from app.ai.exceptions import (
+    LLMBusyError,
+    LLMContextLimitError,
+    LLMInvalidResponseError,
+    LLMRateLimitError,
+    LLMTimeoutError,
+    LLMUnavailableError,
+)
 from app.services.exceptions import (
     ConflictError,
     NotFoundError,
@@ -13,6 +23,28 @@ from app.services.exceptions import (
 
 
 logger = logging.getLogger(__name__)
+
+
+async def handle_chat_error(request: Request, exc: Exception) -> JSONResponse:
+    match exc:
+        case NotFoundError():
+            code, detail = 404, "Conversation not found"
+        case ConflictError() | LLMBusyError():
+            code, detail = 409, "Conversation conflict or AI busy"
+        case LLMContextLimitError():
+            code, detail = 422, "Inference context limit exceeded"
+        case RequestValidationError() | ValidationError() | HTTPException(status_code=400):
+            code, detail = 422, "Invalid chat request"
+        case LLMInvalidResponseError():
+            code, detail = 502, "Invalid inference response"
+        case LLMUnavailableError() | LLMRateLimitError():
+            code, detail = 503, "Inference temporarily unavailable"
+        case LLMTimeoutError():
+            code, detail = 504, "Inference timed out"
+        case _:
+            return await handle_unexpected_error(request, exc)
+
+    return JSONResponse(status_code=code, content={"detail": detail})
 
 
 async def handle_service_error(request: Request, exc: ServiceError) -> JSONResponse:

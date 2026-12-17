@@ -1,0 +1,309 @@
+import asyncio
+from functools import partial
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import sessionmaker
+
+from app.ai.exceptions import (
+    LLMAuthenticationError,
+    LLMBusyError,
+    LLMConfigurationError,
+    LLMContextLimitError,
+    LLMInvalidResponseError,
+    LLMRateLimitError,
+    LLMTimeoutError,
+    LLMUnavailableError,
+)
+from app.ai.orchestrator import AIOrchestrator
+from app.ai.types import LLMMessage, LLMResponse
+from app.api import dependencies
+from app.api.dependencies import get_ai_service
+from app.core.config import Settings, settings
+from app.main import app
+from app.services import conversation, message
+from app.services.ai import AIService
+from app.services.exceptions import ValidationError
+
+
+PEER = ("127.0.0.1", 50000)
+PRIVATE = "private submitted text"
+REPLY = "Assistant reply"
+
+
+def chat_url(conversation_id):
+    return f"/api/v1/conversations/{conversation_id}/chat"
+
+
+@pytest.fixture
+def chat_setup(test_engine, monkeypatch):
+    sessions = sessionmaker(test_engine, expire_on_commit=False)
+    with sessions() as db:
+        conversation_id = conversation.create_conversation(db, channel="chat").id
+    config = Settings(
+        _env_file=None,
+        AI_CLOUD_ENABLED=False,
+        AI_MAX_CONTEXT_TOKENS=4096,
+        OLLAMA_MAX_OUTPUT_TOKENS=64,
+    )
+    provider = Mock(generate=AsyncMock(return_value=LLMResponse(REPLY)))
+    cloud = Mock(generate=AsyncMock(side_effect=AssertionError("Cloud provider called")))
+    orchestrator = AIOrchestrator(config, gemini=cloud, ollama=provider)
+    service = AIService(orchestrator, config=config, session_factory=sessions)
+    generate_reply = AsyncMock(wraps=service.generate_reply)
+    monkeypatch.setattr(service, "generate_reply", generate_reply)
+    monkeypatch.setitem(app.dependency_overrides, get_ai_service, lambda: service)
+    return sessions, conversation_id, provider, generate_reply
+
+
+def stored_messages(sessions, conversation_id):
+    with sessions() as db:
+        return [(row.id, row.role, row.content) for row in message.get_messages(db, conversation_id)]
+
+
+def test_chat_returns_saved_turn_and_uses_conversation_history(chat_setup):
+    sessions, conversation_id, provider, generate_reply = chat_setup
+    with sessions() as db:
+        for role, content in (
+            ("user", "Previous question"),
+            ("assistant", "Previous reply"),
+            ("system", "Stored instructions"),
+        ):
+            message.create_message(db, conversation_id=conversation_id, role=role, content=content)
+        other_id = conversation.create_conversation(db, channel="chat").id
+        message.create_message(db, conversation_id=other_id, role="user", content="Other history")
+
+    with TestClient(app, client=PEER) as client:
+        result = client.post(chat_url(conversation_id), json={"content": PRIVATE})
+
+    assert result.status_code == 201
+    user, assistant = stored_messages(sessions, conversation_id)[-2:]
+    assert user[1:] == ("user", PRIVATE)
+    assert assistant[1:] == ("assistant", REPLY)
+    assert result.json() == {
+        "conversation_id": conversation_id,
+        "user_message_id": user[0],
+        "assistant_message_id": assistant[0],
+        "content": REPLY,
+    }
+    generate_reply.assert_awaited_once()
+    passed_id, payload = generate_reply.await_args.args
+    assert passed_id == conversation_id
+    assert payload.model_dump() == {"role": "user", "content": PRIVATE}
+    provider.generate.assert_awaited_once()
+    request, = provider.generate.await_args.args
+    assert request.messages[0].role == "system"
+    assert request.messages[1:] == (
+        LLMMessage("user", "Previous question"),
+        LLMMessage("assistant", "Previous reply"),
+        LLMMessage("user", PRIVATE),
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"content": None},
+        {"content": 7},
+        {"content": ""},
+        {"content": " \t\n"},
+        {"content": PRIVATE, "role": "assistant"},
+        {"content": PRIVATE, PRIVATE: PRIVATE},
+        {"content": "x" * (settings.AI_MAX_CONTEXT_TOKENS + 1)},
+        {"content": "\u09ac" * (settings.AI_MAX_CONTEXT_TOKENS // 3 + 1)},
+    ],
+)
+def test_invalid_chat_body_is_sanitized(chat_setup, body):
+    sessions, conversation_id, provider, service = chat_setup
+    with TestClient(app, client=PEER) as client:
+        result = client.post(chat_url(conversation_id), json=body)
+
+    assert result.status_code == 422
+    assert result.json() == {"detail": "Invalid chat request"}
+    service.assert_not_called()
+    provider.generate.assert_not_called()
+    assert stored_messages(sessions, conversation_id) == []
+
+
+def test_malformed_body_and_path_are_sanitized(chat_setup):
+    _, conversation_id, _, service = chat_setup
+    with TestClient(app, client=PEER) as client:
+        for body in (f'{{"{PRIVATE}":', b'{"content":"\xff"}', b'{"content":"\\ud800"}'):
+            result = client.post(
+                chat_url(conversation_id), content=body, headers={"Content-Type": "application/json"}
+            )
+            assert result.status_code == 422
+            assert result.json() == {"detail": "Invalid chat request"}
+        for invalid_id in (0, 2**63, "private"):
+            result = client.post(chat_url(invalid_id), json={"content": PRIVATE})
+            assert result.status_code == 422
+            assert result.json() == {"detail": "Invalid chat request"}
+    service.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "detail"),
+    [
+        (LLMBusyError, 409, "Conversation conflict or AI busy"),
+        (LLMContextLimitError, 422, "Inference context limit exceeded"),
+        (LLMInvalidResponseError, 502, "Invalid inference response"),
+        (LLMUnavailableError, 503, "Inference temporarily unavailable"),
+        (LLMRateLimitError, 503, "Inference temporarily unavailable"),
+        (LLMTimeoutError, 504, "Inference timed out"),
+        (LLMAuthenticationError, 500, "Internal server error"),
+        (LLMConfigurationError, 500, "Internal server error"),
+        (RuntimeError, 500, "Internal server error"),
+    ],
+)
+def test_inference_errors_are_sanitized_and_keep_user_message(
+    chat_setup, caplog, error, code, detail
+):
+    sessions, conversation_id, provider, _ = chat_setup
+    provider.generate.side_effect = error(f"secret credentials and {PRIVATE}")
+    with TestClient(app, client=PEER) as client:
+        result = client.post(chat_url(conversation_id), json={"content": PRIVATE})
+
+    assert result.status_code == code
+    assert result.json() == {"detail": detail}
+    assert "secret credentials" not in caplog.text
+    assert PRIVATE not in caplog.text
+    provider.generate.assert_awaited_once()
+    assert [(role, content) for _, role, content in stored_messages(sessions, conversation_id)] == [
+        ("user", PRIVATE)
+    ]
+
+
+def test_default_dependency_builds_service_with_configured_providers(test_engine, monkeypatch):
+    sessions = sessionmaker(test_engine)
+    with sessions() as db:
+        conversation_id = conversation.create_conversation(db, channel="chat").id
+    config = Settings(_env_file=None, AI_CLOUD_ENABLED=False)
+    ollama = Mock(generate=AsyncMock(return_value=LLMResponse(REPLY)))
+    gemini = Mock(generate=AsyncMock())
+    monkeypatch.setattr(dependencies, "settings", config)
+    monkeypatch.setattr(dependencies, "OllamaProvider", Mock(return_value=ollama))
+    monkeypatch.setattr(dependencies, "GeminiProvider", Mock(return_value=gemini))
+    monkeypatch.setattr(
+        dependencies, "AIService", partial(AIService, session_factory=sessions, config=config)
+    )
+
+    with TestClient(app, client=PEER) as client:
+        result = client.post(chat_url(conversation_id), json={"content": PRIVATE})
+
+    assert result.status_code == 201
+    assert result.json()["content"] == REPLY
+    dependencies.OllamaProvider.assert_called_once_with(config)
+    dependencies.GeminiProvider.assert_called_once_with(config)
+    ollama.generate.assert_awaited_once()
+    gemini.generate.assert_not_called()
+
+
+def test_history_context_limit_preserves_user_message_without_inference(chat_setup):
+    sessions, conversation_id, provider, _ = chat_setup
+    with sessions() as db:
+        message.create_message(
+            db, conversation_id=conversation_id, role="user", content="x" * 4097
+        )
+
+    with TestClient(app, client=PEER) as client:
+        result = client.post(chat_url(conversation_id), json={"content": PRIVATE})
+
+    assert result.status_code == 422
+    assert result.json() == {"detail": "Inference context limit exceeded"}
+    provider.generate.assert_not_called()
+    assert stored_messages(sessions, conversation_id)[-1][1:] == ("user", PRIVATE)
+
+
+def test_service_validation_error_is_sanitized(chat_setup):
+    _, conversation_id, provider, service = chat_setup
+    service.side_effect = ValidationError(PRIVATE)
+    with TestClient(app, client=PEER) as client:
+        result = client.post(chat_url(conversation_id), json={"content": PRIVATE})
+    assert result.status_code == 422
+    assert result.json() == {"detail": "Invalid chat request"}
+    provider.generate.assert_not_called()
+
+
+def test_missing_and_inactive_conversations_do_not_write_or_infer(chat_setup):
+    sessions, conversation_id, provider, _ = chat_setup
+    with sessions() as db:
+        conversation.finish_conversation(db, conversation_id)
+    with TestClient(app, client=PEER) as client:
+        missing = client.post(chat_url(conversation_id + 1), json={"content": PRIVATE})
+        inactive = client.post(chat_url(conversation_id), json={"content": PRIVATE})
+
+    assert missing.status_code == 404
+    assert missing.json() == {"detail": "Conversation not found"}
+    assert inactive.status_code == 409
+    assert inactive.json() == {"detail": "Conversation conflict or AI busy"}
+    provider.generate.assert_not_called()
+    assert stored_messages(sessions, conversation_id) == []
+
+
+def test_concurrent_chat_rejects_second_turn_before_writing(chat_setup):
+    sessions, conversation_id, provider, _ = chat_setup
+
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def reply(_request):
+            entered.set()
+            await release.wait()
+            return LLMResponse(REPLY)
+
+        provider.generate.side_effect = reply
+        transport = httpx.ASGITransport(app=app, client=PEER)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            first = asyncio.create_task(
+                client.post(chat_url(conversation_id), json={"content": PRIVATE})
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                second = await asyncio.wait_for(
+                    client.post(chat_url(conversation_id), json={"content": "Second question"}),
+                    timeout=5,
+                )
+                assert second.status_code == 409
+            finally:
+                release.set()
+                assert (await asyncio.wait_for(first, timeout=5)).status_code == 201
+
+    asyncio.run(scenario())
+    provider.generate.assert_awaited_once()
+    assert [content for _, _, content in stored_messages(sessions, conversation_id)] == [PRIVATE, REPLY]
+
+
+def test_conversation_closed_during_inference_discards_reply(chat_setup):
+    sessions, conversation_id, provider, _ = chat_setup
+
+    def finish():
+        with sessions() as db:
+            conversation.finish_conversation(db, conversation_id)
+
+    async def reply(_request):
+        await asyncio.to_thread(finish)
+        return LLMResponse(REPLY)
+
+    provider.generate.side_effect = reply
+    with TestClient(app, client=PEER) as client:
+        result = client.post(chat_url(conversation_id), json={"content": PRIVATE})
+    assert result.status_code == 409
+    assert [content for _, _, content in stored_messages(sessions, conversation_id)] == [PRIVATE]
+
+
+def test_non_loopback_cannot_chat_with_spoofed_headers(chat_setup):
+    sessions, conversation_id, provider, service = chat_setup
+    with TestClient(app, client=("203.0.113.8", 50000)) as client:
+        result = client.post(
+            chat_url(conversation_id),
+            json={"content": PRIVATE},
+            headers={"Forwarded": "for=127.0.0.1", "X-Forwarded-For": "127.0.0.1"},
+        )
+    assert result.status_code == 403
+    assert result.json() == {"detail": "Forbidden"}
+    service.assert_not_called()
+    provider.generate.assert_not_called()
+    assert stored_messages(sessions, conversation_id) == []
