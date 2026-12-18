@@ -6,26 +6,24 @@ from sqlalchemy.orm import Session
 from app.services import call, conversation, customer, message
 from app.services.exceptions import ConflictError
 
+
+def connect_accepted_voice_call(db, conversation_id, customer_id):
+    customer.set_voice_preferences(db, customer_id, voice_consent=True, voice_opt_out=False)
+    call.create_call(db, conversation_id=conversation_id, direction="incoming")
+    call.update_call_status(db, conversation_id, status="ringing")
+    call.connect_call(db, conversation_id, accepted=True, media_ready=lambda: True)
+
+
 def test_call_termination_atomic_rollback(
     db_session, monkeypatch
 ):
+    owner = customer.create_customer(db_session, name="Voice customer")
     created = conversation.create_conversation(
-        db_session, channel="voice"
+        db_session, channel="voice", customer_id=owner.id
     )
     conversation_id = created.id
 
-    call.create_call(
-        db_session,
-        conversation_id=conversation_id,
-        direction="incoming",
-    )
-
-    for status in ("ringing", "connected"):
-        call.update_call_status(
-            db_session,
-            conversation_id,
-            status=status,
-        )
+    connect_accepted_voice_call(db_session, conversation_id, owner.id)
 
     original_finish = conversation_repo.finish_conversation
 
@@ -102,16 +100,7 @@ def test_complete_conversation_workflow(test_engine, channel):
         conversation_id = created_conversation.id
 
         if channel == "voice":
-            call.create_call(
-                db,
-                conversation_id=conversation_id,
-                direction="incoming",
-            )
-
-            for status in ("ringing", "connected"):
-                call.update_call_status(
-                    db, conversation_id, status=status
-                )
+            connect_accepted_voice_call(db, conversation_id, customer_id)
 
         for role, content in (
             ("user", "Hello"),

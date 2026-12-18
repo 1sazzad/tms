@@ -36,6 +36,10 @@ async def handle_chat_error(request: Request, exc: Exception) -> JSONResponse:
             code, detail = 422, "Inference context limit exceeded"
         case RequestValidationError() | ValidationError() | HTTPException(status_code=400):
             code, detail = 422, "Invalid chat request"
+        case HTTPException(status_code=401 | 403 | 404):
+            return JSONResponse(
+                status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers
+            )
         case LLMInvalidResponseError():
             code, detail = 502, "Invalid inference response"
         case LLMUnavailableError() | LLMRateLimitError():

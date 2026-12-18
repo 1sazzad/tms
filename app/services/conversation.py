@@ -57,8 +57,10 @@ def finish_conversation(
         if status not in {"completed", "failed"}:
             raise ValidationError("Invalid terminal status")
 
+        # A call may start concurrently with the standalone conversation finish.
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
         conversation = repository.get_conversation(
-            db, conversation_id
+            db, conversation_id, fresh=True
         )
 
         if conversation is None:

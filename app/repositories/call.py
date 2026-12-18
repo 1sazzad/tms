@@ -24,8 +24,9 @@ def get_call(
     db: Session,
     conversation_id: int,
 ) -> Call | None:
-    statement = select(Call).where(
-        Call.conversation_id == conversation_id
+    statement = (
+        select(Call).where(Call.conversation_id == conversation_id)
+        .execution_options(populate_existing=True)
     )
 
     return db.scalars(statement).one_or_none()

@@ -207,7 +207,7 @@ SQLite is the primary persistent database. SQLAlchemy uses synchronous sessions,
 - Store temporary session state in memory.
 - Store ingested knowledge text and chunks in SQLite. Local filesystem storage remains available for other files.
 - Disable raw audio recording by default.
-- Implement data retention and deletion policies.
+- Voice conversation messages expire from reads and inference history after 30 days by default. Set `VOICE_TRANSCRIPT_RETENTION_DAYS` to change this period. The worker deletes expired rows every 15 minutes while running. Apply the same policy separately to backups and archived database files.
 - Maintain database backups.
 - Consider PostgreSQL when scalability requirements justify migration.
 
@@ -250,23 +250,24 @@ Base path: `/api/v1`
 
 ### 9.3 WebSocket Events
 
-Endpoint: `/ws/v1`
+Connect to `/ws/v1` with the same `Authorization: Bearer <token>` header as REST. Open the socket before starting or receiving calls. The server sends `signaling.ready` after authentication. A connection with `?conversation_id=...` uses the existing metadata endpoint.
 
-| Event | Purpose |
+Send a JSON object with `type` and the integer `conversation_id` of the call's voice conversation.
+
+| Client event | Sender and required fields |
 |---|---|
-| chat.message | Receive customer messages |
-| chat.delta | Stream AI responses |
-| chat.completed | Complete AI responses |
-| call.incoming | Notify incoming calls |
-| call.accept | Accept calls |
-| call.reject | Reject calls |
-| call.end | Terminate calls |
-| webrtc.offer | Initiate media negotiation |
-| webrtc.answer | Respond to media negotiation |
-| webrtc.ice_candidate | Exchange connectivity information |
-| error | Report communication errors |
+| `call.start` | Customer who owns the conversation. An operator must be online. |
+| `call.invite` | Operator. The customer who owns the conversation must be online. |
+| `call.accept`, `call.reject` | Recipient of the pending invitation. |
+| `call.end` | Either participant. |
+| `webrtc.offer` | Customer after acceptance, with `sdp` containing one encrypted sending audio section. |
+| `webrtc.ice_candidate` | Customer after the offer. Include `candidate` and either `sdpMid` or `sdpMLineIndex`. Use a null candidate for end-of-candidates. |
 
-Endpoint contracts and event schemas will be finalized during implementation.
+The server sends `call.ringing` to the initiator and `call.incoming` with `direction` to the recipient. Both participants receive `call.accepted`, then `call.connected` after DTLS and voice setup are ready. REST status updates cannot connect a call. Terminal events include `call.rejected`, `call.ended`, `call.timeout`, `call.revoked` and `call.failed`. The first terminal outcome is written to the call and conversation in one transaction before notification. Invalid commands return an `error` event.
+
+The aiortc peer sends `webrtc.answer` with its gathered candidates to the customer and accepts trickled customer candidates. Set `ICE_SERVERS` to a JSON array with up to one STUN and one TURN entry. Each entry has a `urls` string, and TURN also requires `username` and `credential`. An empty array uses host candidates.
+
+The worker allows one active call and one signaling connection per account, with up to 16 connections. Messages are limited to 64 KiB. A call can use up to 64 customer ICE candidates across the initial SDP and trickle messages. Setup must finish within 30 seconds. The server feeds 16 kHz mono PCM to Silero VAD and runs each detected turn through the shared voice pipeline for the authorized conversation. It rechecks consent before inference and playback and when writing transcripts or replies. Playback uses paced 48 kHz frames. New speech clears queued reply audio, and raw audio recording stays disabled.
 
 ## 10. Security Architecture
 

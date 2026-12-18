@@ -92,12 +92,18 @@ def test_migration_reversibility(migration_database):
 
     with Session(engine) as db:
         assert db.scalar(text("SELECT name FROM customers")) == "Synthetic customer"
+        assert db.execute(text(
+            "SELECT voice_consent, voice_opt_out FROM customers"
+        )).one() == (0, 0)
         document = create_document(db, title="Example", content="Sample document")
         create_chunk(db, document_id=document.id, chunk_index=0, content="Sample chunk")
         db.commit()
 
     run_alembic("downgrade", INITIAL_REVISION)
     assert set(inspect(engine).get_table_names()) == INITIAL_TABLES
+    assert {"voice_consent", "voice_opt_out"}.isdisjoint(
+        column["name"] for column in inspect(engine).get_columns("customers")
+    )
     with engine.connect() as connection:
         assert connection.scalar(text("SELECT name FROM customers")) == "Synthetic customer"
         assert connection.scalar(text(

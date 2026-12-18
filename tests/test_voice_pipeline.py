@@ -224,7 +224,11 @@ def test_barge_in_during_stt_keeps_new_capture_and_serializes_work(setup):
 
 def test_barge_in_during_tts_drops_stale_audio_and_keeps_committed_turn(setup):
     sessions, conversation_id, _, ai, stt, tts = setup
-    pipeline = VoicePipeline(conversation_id, vad=FrameVAD(), stt=stt, ai=ai, tts=tts)
+    interrupted = asyncio.Event()
+    pipeline = VoicePipeline(
+        conversation_id, vad=FrameVAD(), stt=stt, ai=ai, tts=tts,
+        on_interrupt=interrupted.set,
+    )
 
     async def run():
         started = asyncio.Event()
@@ -240,8 +244,9 @@ def test_barge_in_during_tts_drops_stale_audio_and_keeps_committed_turn(setup):
         await started.wait()
         saved = read_messages(sessions, conversation_id)
         assert len(saved) == 2
+        interrupted.clear()
         second = asyncio.create_task(pipeline.process(VOICE * 2 + SILENCE * 2))
-        await asyncio.sleep(0)
+        await interrupted.wait()
         stt.transcribe.assert_awaited_once()
         release.set()
 
@@ -257,7 +262,11 @@ def test_barge_in_during_tts_drops_stale_audio_and_keeps_committed_turn(setup):
 
 def test_barge_in_waits_for_ai_persistence_before_next_inference(setup, monkeypatch):
     sessions, conversation_id, _, ai, stt, tts = setup
-    pipeline = VoicePipeline(conversation_id, vad=FrameVAD(), stt=stt, ai=ai, tts=tts)
+    interrupted = asyncio.Event()
+    pipeline = VoicePipeline(
+        conversation_id, vad=FrameVAD(), stt=stt, ai=ai, tts=tts,
+        on_interrupt=interrupted.set,
+    )
     generate_reply = ai.generate_reply
 
     async def run():
@@ -273,8 +282,9 @@ def test_barge_in_waits_for_ai_persistence_before_next_inference(setup, monkeypa
         monkeypatch.setattr(ai, "generate_reply", delayed_reply)
         first = asyncio.create_task(pipeline.process(VOICE + SILENCE * 2))
         await started.wait()
+        interrupted.clear()
         second = asyncio.create_task(pipeline.process(VOICE + SILENCE * 2))
-        await asyncio.sleep(0)
+        await interrupted.wait()
         stt.transcribe.assert_awaited_once()
         release.set()
 

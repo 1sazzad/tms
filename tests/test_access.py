@@ -7,6 +7,7 @@ import uvicorn
 
 from app.db import session
 from app.main import app
+from app.schemas.signaling import MAX_SIGNAL_BYTES
 from app.services import customer
 
 
@@ -66,4 +67,7 @@ def test_supported_startup_binds_loopback_and_disables_proxy_headers(monkeypatch
 
     runpy.run_module("app", run_name="__main__")
 
-    run.assert_called_once_with("app.main:app", host="127.0.0.1", proxy_headers=False)
+    run.assert_called_once_with(
+        "app.main:app", host="127.0.0.1", proxy_headers=False,
+        ws="wsproto", ws_max_size=MAX_SIGNAL_BYTES, workers=1,
+    )

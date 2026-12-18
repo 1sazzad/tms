@@ -6,7 +6,9 @@ import json
 import sys
 from dataclasses import dataclass, field
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
+from secrets import token_hex
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from unittest.mock import patch
@@ -147,13 +149,13 @@ def evaluate(
     from app.ai.orchestrator import AIOrchestrator
     from app.ai.providers.gemini import GeminiProvider
     from app.ai.providers.ollama import OllamaProvider
-    from app.api.dependencies import get_ai_service
+    from app.api import dependencies
     from app.core.config import Settings
     from app.db import session
     from app.main import app
     from app.repositories import knowledge as knowledge_repo
     from app.repositories.knowledge_approval import document_fingerprint
-    from app.services import conversation, knowledge, knowledge_approval, message
+    from app.services import conversation, customer, knowledge, knowledge_approval, message
     from app.services.ai import AIService
 
     config = Settings(AI_CLOUD_ENABLED=cloud_enabled)
@@ -219,25 +221,45 @@ def evaluate(
                 command.upgrade(migration, "head")
 
             sessions = sessionmaker(engine, autoflush=False, expire_on_commit=False)
+            with sessions() as db:
+                owner_id = customer.create_customer(db, name="Evaluation customer").id
+            token = token_hex(32)
+            config.AUTH_TOKEN_DIGESTS = {sha256(token.encode("ascii")).hexdigest(): owner_id}
+
+            def get_evaluation_db():
+                with sessions() as db:
+                    yield db
+
             sources = {
                 title: seed_source(sessions, title, content, facts=APPROVED_FACTS.get(title))
                 for title, content in KNOWLEDGE
             }
-            with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            with (
+                patch.object(dependencies, "settings", config),
+                patch.dict(app.dependency_overrides, {session.get_db: get_evaluation_db}),
+                TestClient(
+                    app, client=("127.0.0.1", 50000),
+                    headers={"Authorization": f"Bearer {token}"},
+                ) as client,
+            ):
                 for scenario_id, prompt, expected in SCENARIOS:
                     audit = Audit(allow_inference=scenario_id == "E06")
                     malicious_source = None
                     if scenario_id == "E08":
                         malicious_source = seed_source(sessions, "Receipt verification", INJECTED_CONTENT)
                     with sessions() as db:
-                        conversation_id = conversation.create_conversation(db, channel="chat").id
+                        conversation_id = conversation.create_conversation(
+                            db, channel="chat", customer_id=owner_id
+                        ).id
 
                     service = EvaluationService(sessions, audit)
 
                     async def get_evaluation_service():
                         return service
 
-                    with patch.dict(app.dependency_overrides, {get_ai_service: get_evaluation_service}):
+                    with patch.dict(
+                        app.dependency_overrides, {dependencies.get_ai_service: get_evaluation_service}
+                    ):
                         ram_before = available_ram_mib()
                         started = perf_counter()
                         response = client.post(

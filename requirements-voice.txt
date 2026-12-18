@@ -1,5 +1,5 @@
 # Silero VAD uses the standalone v6.2.3 ONNX model with ONNX Runtime.
-aiortc==1.14.0
+aiortc==1.17.2
 av==16.1.0
 ctranslate2==4.9.3
 faster-whisper==1.2.1

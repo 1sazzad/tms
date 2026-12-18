@@ -3,6 +3,12 @@ import traceback
 
 
 def _sanitize_uvicorn_error(record: logging.LogRecord) -> bool:
+    # ASGI trace records include raw headers. WebSocket handshake logs include queries.
+    if record.levelno < logging.DEBUG:
+        return False
+    if isinstance(record.msg, str) and '"WebSocket %s"' in record.msg:
+        client, target, *rest = record.args
+        record.args = (client, target.partition("?")[0], *rest)
     if record.exc_info:
         error_type, _, stack = record.exc_info
         locations = " -> ".join(
@@ -25,5 +31,6 @@ def _sanitize_uvicorn_access(record: logging.LogRecord) -> bool:
 
 
 def install_uvicorn_log_filters() -> None:
+    logging.getLogger("uvicorn.asgi").addFilter(_sanitize_uvicorn_error)
     logging.getLogger("uvicorn.error").addFilter(_sanitize_uvicorn_error)
     logging.getLogger("uvicorn.access").addFilter(_sanitize_uvicorn_access)

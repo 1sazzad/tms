@@ -1,6 +1,6 @@
 import pytest
 
-from app.services import call, conversation
+from app.services import call, conversation, customer
 from app.services.exceptions import (
     ConflictError,
     NotFoundError,
@@ -10,8 +10,12 @@ from app.services.exceptions import (
 
 @pytest.fixture
 def voice_id(db_session):
+    owner = customer.create_customer(db_session, name="Voice customer")
+    customer.set_voice_preferences(
+        db_session, owner.id, voice_consent=True, voice_opt_out=False
+    )
     result = conversation.create_conversation(
-        db_session, channel="voice"
+        db_session, channel="voice", customer_id=owner.id
     )
     return result.id
 
@@ -83,6 +87,17 @@ def test_inactive_conversation(db_session, voice_id):
         )
 
 
+def test_legacy_voice_conversation_without_customer_cannot_dispatch_or_connect(db_session):
+    conversation_id = conversation.create_conversation(db_session, channel="voice").id
+    with pytest.raises(ConflictError, match="voice permission"):
+        call.create_call(db_session, conversation_id=conversation_id, direction="outgoing")
+
+    call.create_call(db_session, conversation_id=conversation_id, direction="incoming")
+    call.update_call_status(db_session, conversation_id, status="ringing")
+    with pytest.raises(ConflictError, match="voice permission"):
+        call.connect_call(db_session, conversation_id, accepted=True, media_ready=lambda: True)
+
+
 def test_duplicate_call(db_session, call_conversation_id):
     with pytest.raises(ConflictError):
         call.create_call(
@@ -132,9 +147,7 @@ def test_terminal_lifecycle(
     db_session, call_conversation_id, transitions, expected_status
 ):
     for status in transitions:
-        result = call.update_call_status(
-            db_session, call_conversation_id, status=status
-        )
+        result = transition(db_session, call_conversation_id, status)
 
     associated = conversation.get_conversation(
         db_session, call_conversation_id
@@ -195,20 +208,22 @@ _STATE_PATHS = {
 }
 
 
+def transition(db, conversation_id, status):
+    if status == "connected":
+        return call.connect_call(db, conversation_id, accepted=True, media_ready=lambda: True)
+    return call.update_call_status(db, conversation_id, status=status)
+
+
 @pytest.mark.parametrize("source", _STATES)
 @pytest.mark.parametrize("target", _STATES)
 def test_call_transition_matrix(
     db_session, call_conversation_id, source, target
 ):
     for status in _STATE_PATHS[source]:
-        call.update_call_status(
-            db_session, call_conversation_id, status=status
-        )
+        transition(db_session, call_conversation_id, status)
 
     if (source, target) in _VALID_TRANSITIONS:
-        result = call.update_call_status(
-            db_session, call_conversation_id, status=target
-        )
+        result = transition(db_session, call_conversation_id, target)
 
         assert result.status == target
 

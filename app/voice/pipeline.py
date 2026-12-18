@@ -1,7 +1,7 @@
 """Process one conversation's PCM stream through the shared AI reply service."""
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -10,7 +10,7 @@ from app.services.ai import AIService, AITurnResult
 
 from .stt import Transcription, WhisperSTT
 from .tts import PiperTTS, SynthesizedAudio
-from .vad import FRAME_SAMPLES, SAMPLE_RATE, SileroVAD
+from .vad import FRAME_SAMPLES, SAMPLE_RATE, SileroVAD, SpeechEvent
 
 _FRAME_BYTES = FRAME_SAMPLES * 2
 _MAX_CHUNK_BYTES = SAMPLE_RATE * 2
@@ -42,6 +42,8 @@ class VoicePipeline:
         ai: AIService,
         tts: PiperTTS,
         max_utterance_seconds: int = 20,
+        authorize: Callable[[], Awaitable[None]] | None = None,
+        on_interrupt: Callable[[], None] | None = None,
     ) -> None:
         if type(max_utterance_seconds) is not int or max_utterance_seconds <= 0:
             raise ValueError("max_utterance_seconds must be a positive integer")
@@ -50,10 +52,15 @@ class VoicePipeline:
         self._stt = stt
         self._ai = ai
         self._tts = tts
+        self._authorize = authorize
+        self._on_interrupt = on_interrupt
         self._max_utterance_bytes = max_utterance_seconds * SAMPLE_RATE * 2
         self._generation = 0
         self._response: asyncio.Task[VoiceTurn | None] | None = None
         self._response_lock = asyncio.Lock()
+        self._capture_lock = asyncio.Lock()
+        self._responses: set[asyncio.Task[VoiceTurn | None]] = set()
+        self._closed = False
         self._utterance = bytearray()
         self._reset_capture()
 
@@ -74,51 +81,73 @@ class VoicePipeline:
         response, self._response = self._response, None
         if response is not None:
             response.cancel()
+        if self._on_interrupt is not None:
+            self._on_interrupt()
 
     async def process(self, pcm: bytes) -> list[VoiceTurn]:
         """Consume up to one second of mono 16 kHz signed little-endian PCM.
 
-        Submit chunks in arrival order on one event loop. Capture is synchronous;
-        callers may submit more chunks while an earlier call awaits a response.
+        Submit chunks in arrival order on one event loop. Callers may submit
+        more chunks while an earlier call awaits a response.
         Check each returned turn's generation again before sending its audio.
         """
+        response = await self.feed(pcm)
+        return await self.result(response) if response is not None else []
+
+    async def feed(
+        self, pcm: bytes, *, discontinuity: bool = False
+    ) -> asyncio.Task[VoiceTurn | None] | None:
+        """Advance capture and return pending work without waiting for inference."""
         if len(pcm) % 2 or len(pcm) > _MAX_CHUNK_BYTES:
             raise ValueError("Voice feed requires whole 16-bit samples and at most one second of PCM")
+        async with self._capture_lock:
+            if self._closed:
+                return None
+            if discontinuity:
+                self.interrupt()
+                self._reset_capture()
+            response = None
+            try:
+                data = self._pending + pcm
+                complete = len(data) - len(data) % _FRAME_BYTES
+                for offset in range(0, complete, _FRAME_BYTES):
+                    frame = data[offset : offset + _FRAME_BYTES]
+                    events = await _finish_stage(asyncio.to_thread(self._vad.process, frame))
+                    utterance = self._process_frame(frame, events)
+                    if utterance:
+                        # Only schedule the latest utterance in this capture batch.
+                        response = (utterance, self._generation)
+                self._pending = data[complete:]
+            except (Exception, asyncio.CancelledError):
+                self.interrupt()
+                self._reset_capture()
+                raise
+            if self._closed or response is None or response[1] != self._generation:
+                return None
+            task = self._response = asyncio.create_task(self._reply(*response))
+            self._responses.add(task)
+            task.add_done_callback(self._response_done)
+            return task
 
-        response = None
-        try:
-            data = self._pending + pcm
-            complete = len(data) - len(data) % _FRAME_BYTES
-            for offset in range(0, complete, _FRAME_BYTES):
-                frame = data[offset : offset + _FRAME_BYTES]
-                utterance = self._process_frame(frame)
-                if utterance:
-                    self._response = response = asyncio.create_task(
-                        self._reply(utterance, self._generation)
-                    )
-            self._pending = data[complete:]
-        except Exception:
-            self.interrupt()
-            self._reset_capture()
-            raise
-        if response is None:
-            return []
+    def _response_done(self, task: asyncio.Task[VoiceTurn | None]) -> None:
+        self._responses.discard(task)
+        if not task.cancelled():
+            task.exception()
 
+    async def result(self, response: asyncio.Task[VoiceTurn | None]) -> list[VoiceTurn]:
         try:
             turn = await asyncio.shield(response)
         except asyncio.CancelledError:
             caller = asyncio.current_task()
             if caller is not None and caller.cancelling():
                 if response is self._response:
-                    self.interrupt()
-                    self._reset_capture()
+                    await self._discard_current_capture()
                 raise
             return []
         except Exception:
             if response is not self._response:
                 return []
-            self.interrupt()
-            self._reset_capture()
+            await self._discard_current_capture()
             raise
         finally:
             if response is self._response and response.done():
@@ -128,8 +157,19 @@ class VoicePipeline:
             return []
         return [turn]
 
-    def _process_frame(self, frame: bytes) -> bytes | None:
-        events = self._vad.process(frame)
+    async def close(self) -> None:
+        self._closed = True
+        await self._discard_current_capture()
+        await asyncio.gather(*self._responses, return_exceptions=True)
+
+    async def _discard_current_capture(self) -> None:
+        self.interrupt()
+        generation = self._generation
+        async with self._capture_lock:
+            if generation == self._generation:
+                self._reset_capture()
+
+    def _process_frame(self, frame: bytes, events: list[SpeechEvent]) -> bytes | None:
         if events:
             event = events[0]  # Silero emits at most one boundary per frame.
             if event.kind == "start":
@@ -153,6 +193,8 @@ class VoicePipeline:
         async with self._response_lock:
             if generation != self._generation:
                 return None
+            if self._authorize is not None:
+                await self._authorize()
             transcript = await _finish_stage(self._stt.transcribe(pcm))
             text = transcript.text.strip()
             if not text:
@@ -162,10 +204,14 @@ class VoicePipeline:
                 transcript.language == "bn"
                 and transcript.language_probability >= _BANGLA_HINT_MIN_PROBABILITY
             )
+            if self._authorize is not None:
+                await self._authorize()
             reply = await _finish_stage(self._ai.generate_reply(
                 self._conversation_id, MessageCreateBody(role="user", content=text),
                 language_hint="bn" if bangla_detected else None,
             ))
+            if self._authorize is not None:
+                await self._authorize()
             audio = await _finish_stage(
                 self._tts.synthesize(reply.response.content, language=reply.policy.language)
             )

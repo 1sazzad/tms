@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.api.dependencies import get_account
 from app.db import session
 from app.main import app
 from app.models import Call, Conversation, Customer, Message
@@ -13,7 +14,7 @@ from app.schemas.call import CallResponse
 from app.schemas.conversation import ConversationResponse
 from app.schemas.customer import CustomerResponse
 from app.schemas.message import MessageResponse
-from app.services import customer
+from app.services import call as call_service, customer
 from app.services.exceptions import ServiceError
 
 
@@ -31,6 +32,7 @@ def client(test_engine, monkeypatch, request):
 
     monkeypatch.setattr(session.engine, "connect", reject_development_connection)
     monkeypatch.setitem(app.dependency_overrides, session.get_db, override_get_db)
+    monkeypatch.setitem(app.dependency_overrides, get_account, lambda: "operator")
     raise_server_exceptions = getattr(request, "param", True)
     with TestClient(
         app, client=("127.0.0.1", 50000), raise_server_exceptions=raise_server_exceptions
@@ -46,9 +48,15 @@ def response_data(response, status, schema):
     return data
 
 
-def create_call(client):
+def create_call(client, db_session):
+    owner = customer.create_customer(db_session, name="Voice customer")
+    customer.set_voice_preferences(
+        db_session, owner.id, voice_consent=True, voice_opt_out=False
+    )
     voice = response_data(
-        client.post(f"{API}/conversations", json={"channel": "voice"}),
+        client.post(
+            f"{API}/conversations", json={"channel": "voice", "customer_id": owner.id}
+        ),
         201,
         ConversationResponse,
     )
@@ -128,7 +136,7 @@ def test_customer_chat_and_message_workflow(client, db_session):
 
 
 def test_call_lifecycle_and_conversation_sync(client, db_session):
-    call = create_call(client)
+    call = create_call(client, db_session)
     conversation_id = call["conversation_id"]
     path = f"{API}/calls/{conversation_id}"
     assert response_data(client.get(path), 200, CallResponse) == call
@@ -144,11 +152,15 @@ def test_call_lifecycle_and_conversation_sync(client, db_session):
     assert invalid.json() == {"detail": "Invalid call transition: pending -> connected"}
     assert response_data(client.get(path), 200, CallResponse) == call
 
-    for status in ("ringing", "connected", "completed"):
-        updated = response_data(
-            client.patch(f"{path}/status", json={"status": status}), 200, CallResponse
-        )
-        assert updated["status"] == status
+    assert client.patch(f"{path}/status", json={"status": "ringing"}).status_code == 200
+    bypass = client.patch(f"{path}/status", json={"status": "connected"})
+    assert bypass.status_code == 409
+    assert client.get(path).json()["started_at"] is None
+    call_service.connect_call(db_session, conversation_id, accepted=True, media_ready=lambda: True)
+    updated = response_data(
+        client.patch(f"{path}/status", json={"status": "completed"}), 200, CallResponse
+    )
+    assert updated["status"] == "completed"
 
     assert updated["started_at"] is not None
     assert updated["ended_at"] is not None
@@ -286,13 +298,13 @@ def test_internal_errors_are_sanitized(client, monkeypatch, caplog, error):
 
 @pytest.mark.parametrize("client", [False], indirect=True)
 def test_failed_terminal_update_rolls_back_and_next_request_recovers(
-    client, test_engine, monkeypatch
+    client, test_engine, db_session, monkeypatch
 ):
-    call = create_call(client)
+    call = create_call(client, db_session)
     conversation_id = call["conversation_id"]
     path = f"{API}/calls/{conversation_id}"
-    for status in ("ringing", "connected"):
-        assert client.patch(f"{path}/status", json={"status": status}).status_code == 200
+    assert client.patch(f"{path}/status", json={"status": "ringing"}).status_code == 200
+    call_service.connect_call(db_session, conversation_id, accepted=True, media_ready=lambda: True)
 
     original_finish = conversation_repo.finish_conversation
 

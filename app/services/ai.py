@@ -46,10 +46,12 @@ class AIService:
         *,
         session_factory: Callable[[], Session] = SessionLocal,
         config: Settings = settings,
+        authorize: Callable[[Session, int], None] | None = None,
     ) -> None:
         self._orchestrator = orchestrator
         self._session_factory = session_factory
         self._history_byte_limit = config.AI_MAX_CONTEXT_TOKENS
+        self._authorize = authorize
 
     async def generate_reply(
         self, conversation_id: int, user_message: MessageCreateBody,
@@ -70,6 +72,8 @@ class AIService:
             )
             user_message_id, history, routing, sources = await asyncio.shield(worker)
             if routing.route == "greeting":
+                if self._authorize is not None:
+                    await asyncio.to_thread(self._check_authorization, conversation_id)
                 response = await self._orchestrator.generate(_greeting_request(routing.language))
                 worker = loop.run_in_executor(
                     None, self._persist_reply, conversation_id, history, response.content
@@ -95,7 +99,7 @@ class AIService:
     ) -> tuple[int, tuple[HistoryMessage, ...], PolicyAnswer, tuple[tuple[int, int], ...]]:
         with self._session_factory() as db:
             user_message_id = message.create_ai_user_message(
-                db, conversation_id=conversation_id, content=content
+                db, conversation_id=conversation_id, content=content, authorize=self._authorize
             )
         with self._session_factory() as db:
             history = message.get_turn_history(
@@ -114,6 +118,11 @@ class AIService:
                 matches = []
         sources = tuple((match.document_id, match.chunk_id) for match in matches)
         return user_message_id, history, routing, sources
+
+    def _check_authorization(self, conversation_id: int) -> None:
+        if self._authorize is not None:
+            with self._session_factory() as db, db.begin():
+                self._authorize(db, conversation_id)
 
     def _persist_policy_reply(
         self, conversation_id: int, history: tuple[HistoryMessage, ...], routing: PolicyAnswer
@@ -142,6 +151,7 @@ class AIService:
                 content=content,
                 expected_history=history,
                 byte_limit=self._history_byte_limit,
+                authorize=self._authorize,
             )
 
 

@@ -1,7 +1,12 @@
-from typing import Annotated
+from re import fullmatch
+from typing import Annotated, Literal
 
-from pydantic import AnyHttpUrl, Field, SecretStr, StringConstraints, ValidationInfo, field_validator
+from pydantic import (
+    AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, StringConstraints, ValidationInfo,
+    field_validator, model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from app.schemas.base import PositiveID
 
 
 ModelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -12,6 +17,38 @@ InferenceTimeout = Annotated[float, Field(gt=0, le=120)]
 DEFAULT_KNOWLEDGE_CHUNK_SIZE = 1_000
 DEFAULT_KNOWLEDGE_CHUNK_OVERLAP = 150
 MAX_KNOWLEDGE_TOP_K = 10
+TokenDigest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+Account = Literal["operator"] | PositiveID
+
+
+class IceServerSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    urls: Annotated[str, StringConstraints(max_length=320)]
+    username: Annotated[str, StringConstraints(min_length=1, max_length=512)] | None = None
+    credential: SecretStr | None = Field(default=None, repr=False, exclude=True)
+
+    @model_validator(mode="after")
+    def validate_server(self):
+        uri = fullmatch(
+            r"(stun|turn|turns):[a-zA-Z0-9.-]+(?::([0-9]{1,5}))?(?:\?transport=(udp|tcp))?",
+            self.urls,
+        )
+        if uri is None:
+            raise ValueError("Invalid ICE server URI")
+        scheme, port, transport = uri.groups()
+        if port is not None and not 1 <= int(port) <= 65535:
+            raise ValueError("Invalid ICE server port")
+        if scheme == "stun":
+            if transport or self.username is not None or self.credential is not None:
+                raise ValueError("STUN does not accept transport or credentials")
+        else:
+            if scheme == "turns" and transport == "udp":
+                raise ValueError("Secure TURN requires TCP")
+            secret = self.credential.get_secret_value() if self.credential is not None else ""
+            if self.username is None or not 1 <= len(secret) <= 512:
+                raise ValueError("TURN requires a username and password")
+        return self
 
 
 class Settings(BaseSettings):
@@ -19,6 +56,14 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
     DEBUG: bool = False
     DATABASE_URL: str = "sqlite:///./data/tms.db"
+    AUTH_TOKEN_DIGESTS: dict[TokenDigest, Account] = Field(
+        default_factory=dict, exclude=True, repr=False
+    )
+    ICE_SERVERS: list[IceServerSettings] = Field(
+        default_factory=list, max_length=2, exclude=True, repr=False
+    )
+    WEBRTC_ALLOW_PRIVATE_ICE: bool = False
+    VOICE_TRANSCRIPT_RETENTION_DAYS: int = Field(default=30, ge=1, le=365)
 
     KNOWLEDGE_MAX_DOCUMENT_CHARS: int = Field(default=100_000, ge=1, le=1_000_000)
     KNOWLEDGE_CHUNK_SIZE: int = Field(default=DEFAULT_KNOWLEDGE_CHUNK_SIZE, ge=1)
@@ -42,6 +87,14 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         hide_input_in_errors=True,
     )
+
+    @field_validator("ICE_SERVERS")
+    @classmethod
+    def validate_ice_servers(cls, servers: list[IceServerSettings]) -> list[IceServerSettings]:
+        kinds = {"stun" if server.urls.startswith("stun:") else "turn" for server in servers}
+        if len(kinds) != len(servers):
+            raise ValueError("Configure at most one STUN and one TURN server")
+        return servers
 
     @field_validator("KNOWLEDGE_CHUNK_OVERLAP")
     @classmethod

@@ -1,7 +1,7 @@
 import asyncio
 import json
 import sqlite3
-from datetime import datetime
+from datetime import timedelta
 from threading import Event, get_ident
 
 import httpx
@@ -16,6 +16,7 @@ from app.ai.providers.gemini import GeminiProvider
 from app.ai.providers.ollama import OllamaProvider
 from app.ai.types import LLMMessage, LLMResponse, LLMResponseMetadata
 from app.core.config import Settings
+from app.core.time import utc_now
 from app.models.message import Message
 from app.repositories import knowledge as knowledge_repo
 from app.repositories import message as message_repo
@@ -79,10 +80,11 @@ def test_ordered_history_stays_in_database_and_is_not_forwarded(database, channe
         ):
             message.create_message(db, conversation_id=conversation_id, role=role, content=content)
         with db.begin():
-            db.execute(update(Message).values(created_at=datetime(2025, 1, 1)))
+            earlier = utc_now() - timedelta(days=2)
+            db.execute(update(Message).values(created_at=earlier))
             db.execute(
                 update(Message).where(Message.content == "Later timestamp")
-                .values(created_at=datetime(2025, 1, 2))
+                .values(created_at=earlier + timedelta(days=1))
             )
 
     loop_thread = get_ident()

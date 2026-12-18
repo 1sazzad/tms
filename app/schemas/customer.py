@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import AfterValidator
+from pydantic import AfterValidator, StrictBool
 
 from app.schemas.base import RequestSchema, ResponseSchema
 
@@ -28,3 +28,13 @@ class CustomerResponse(ResponseSchema):
     email: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class VoicePreferencesUpdate(RequestSchema):
+    voice_consent: StrictBool
+    voice_opt_out: StrictBool
+
+
+class VoicePreferencesResponse(ResponseSchema):
+    voice_consent: bool
+    voice_opt_out: bool

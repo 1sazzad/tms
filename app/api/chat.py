@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Request, status
 from fastapi.routing import APIRoute
 
-from app.api.dependencies import ChatAIService, PositivePathID
+from app.api.dependencies import ChatAIService, OwnedConversationID
 from app.api.exception_handlers import handle_chat_error
 from app.schemas.chat import ChatError, ChatRequest, ChatResponse
 from app.schemas.message import MessageCreateBody
@@ -27,7 +27,7 @@ router = APIRouter(prefix="/conversations", tags=["Conversations"], route_class=
     "/{conversation_id}/chat",
     response_model=ChatResponse,
     status_code=status.HTTP_201_CREATED,
-    responses={code: {"model": ChatError} for code in (404, 409, 422, 500, 502, 503, 504)},
+    responses={code: {"model": ChatError} for code in (401, 403, 404, 409, 422, 500, 502, 503, 504)},
     description=(
         "The user message can remain saved after an inference failure or cancellation. "
         "Client disconnect does not guarantee cancellation, and an in-flight database "
@@ -35,7 +35,7 @@ router = APIRouter(prefix="/conversations", tags=["Conversations"], route_class=
     ),
 )
 async def chat(
-    conversation_id: PositivePathID,
+    conversation_id: OwnedConversationID,
     payload: ChatRequest,
     service: ChatAIService,
 ) -> ChatResponse:

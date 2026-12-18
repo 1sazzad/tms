@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from sqlalchemy.orm import Session
 
 from app.core.time import utc_now
@@ -22,8 +24,10 @@ def create_conversation(
 def get_conversation(
     db: Session,
     conversation_id: int,
+    *,
+    fresh: bool = False,
 ) -> Conversation | None:
-    return db.get(Conversation, conversation_id)
+    return db.get(Conversation, conversation_id, populate_existing=fresh)
 
 
 def finish_conversation(
@@ -31,12 +35,13 @@ def finish_conversation(
     conversation: Conversation,
     *,
     status: str = "completed",
+    ended_at: datetime | None = None,
 ) -> Conversation:
     if status not in {"completed", "failed"}:
         raise ValueError("Invalid terminal status")
 
     conversation.status = status
-    conversation.ended_at = utc_now()
+    conversation.ended_at = ended_at if ended_at is not None else utc_now()
 
     db.flush()
     return conversation

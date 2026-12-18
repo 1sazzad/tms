@@ -70,13 +70,18 @@ def _reserve_write_transaction(db: Session) -> None:
     db.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
 
-def create_ai_user_message(db: Session, *, conversation_id: int, content: str) -> int:
+def create_ai_user_message(
+    db: Session, *, conversation_id: int, content: str,
+    authorize: Callable[[Session, int], None] | None = None,
+) -> int:
     try:
         with db.begin():
             if not content.strip():
                 raise ValidationError("Message content cannot be empty")
             _reserve_write_transaction(db)
             _require_active_conversation(db, conversation_id)
+            if authorize is not None:
+                authorize(db, conversation_id)
             user_message = message_repo.create_message(
                 db, conversation_id=conversation_id, role="user", content=content
             )
@@ -107,12 +112,15 @@ def create_assistant_reply(
     content: str | Callable[[Session], str],
     expected_history: tuple[message_repo.HistoryMessage, ...],
     byte_limit: int,
+    authorize: Callable[[Session, int], None] | None = None,
 ) -> int:
     with db.begin():
         if isinstance(content, str) and not content.strip():
             raise ValidationError("Message content cannot be empty")
         _reserve_write_transaction(db)
         _require_active_conversation(db, conversation_id)
+        if authorize is not None:
+            authorize(db, conversation_id)
         history = message_repo.get_context_history(db, conversation_id, byte_limit=byte_limit)
         if not history or history != expected_history or history[-1].role != "user":
             raise ConflictError("Conversation history changed during inference")

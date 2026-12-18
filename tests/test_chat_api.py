@@ -41,6 +41,11 @@ def chat_url(conversation_id):
     return f"/api/v1/conversations/{conversation_id}/chat"
 
 
+@pytest.fixture(autouse=True)
+def authenticate_operator(monkeypatch):
+    monkeypatch.setitem(app.dependency_overrides, dependencies.get_account, lambda: "operator")
+
+
 @pytest.fixture
 def chat_setup(migrated_engine, monkeypatch):
     sessions = sessionmaker(migrated_engine, expire_on_commit=False)

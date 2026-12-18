@@ -2,6 +2,7 @@ from sqlalchemy.orm import Session
 
 from app.models.customer import Customer
 from app.repositories import customer as repository
+from app.services.voice_access import notify_revocation
 from app.services.exceptions import (
     NotFoundError,
     ValidationError,
@@ -55,3 +56,23 @@ def get_customer(
             raise NotFoundError("Customer not found")
 
         return customer
+
+
+def set_voice_preferences(
+    db: Session,
+    customer_id: int,
+    *,
+    voice_consent: bool,
+    voice_opt_out: bool,
+) -> Customer:
+    with db.begin():
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        customer = db.get(Customer, customer_id, populate_existing=True)
+        if customer is None:
+            raise NotFoundError("Customer not found")
+        customer.voice_consent = voice_consent
+        customer.voice_opt_out = voice_opt_out
+
+    if not voice_consent or voice_opt_out:
+        notify_revocation(customer_id)
+    return customer

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TMS Voice</title>
+  <link rel="stylesheet" href="/voice/assets/styles.css">
+  <script type="module" src="/voice/assets/client.mjs"></script>
+</head>
+<body>
+  <main>
+    <h1>TMS Voice</h1>
+    <form id="login" autocomplete="off">
+      <label for="token">Access token</label>
+      <input id="token" type="password" required autocomplete="off" spellcheck="false">
+      <button>Connect</button>
+    </form>
+    <p id="status" role="status">Disconnected</p>
+    <section id="session" hidden aria-label="Voice session">
+      <button id="disconnect">Sign out</button>
+      <section id="preferences" hidden aria-label="Voice preferences">
+        <label><input id="consent" type="checkbox"> Allow voice calls and transcription</label>
+        <label><input id="opt-out" type="checkbox"> Opt out of voice calls</label>
+        <button id="save">Save preferences</button>
+      </section>
+      <section id="customer" hidden aria-label="Customer call">
+        <button id="start">Start call</button>
+      </section>
+      <form id="operator" hidden>
+        <label for="conversation">Voice conversation ID</label>
+        <input id="conversation" inputmode="numeric" pattern="[0-9]+" required>
+        <button>Invite customer</button>
+      </form>
+      <div id="controls">
+        <button id="accept" hidden>Accept</button>
+        <button id="reject" hidden>Reject</button>
+        <button id="end" hidden>Hang up</button>
+      </div>
+      <audio id="speaker" controls autoplay hidden></audio>
+    </section>
+  </main>
+</body>
+</html>
