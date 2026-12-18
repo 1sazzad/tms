@@ -9,12 +9,14 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
+.data/
 # Local data
 data/
 *.db
 *.db-journal
 *.db-wal
 *.db-shm
+*.quick-tunnel-testers.txt
 
 # Editor and logs
 .vscode/

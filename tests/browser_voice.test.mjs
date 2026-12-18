@@ -43,14 +43,28 @@ function fixture() {
 }
 
 test("ticket stays out of URL and credentials are cleared on sign-out", async () => {
-  const {client, requests} = fixture();
+  const {client} = fixture();
   await client.connect("bearer-secret");
   assert.equal(client.socket.url, "wss://voice.test/ws/v1/browser");
   assert.deepEqual(client.socket.protocols, ["tms.voice.v1", "single-use"]);
-  assert.equal(requests[0].init.headers.Authorization, "Bearer bearer-secret");
-  assert.equal(requests[0].init.credentials, "omit");
   client.disconnect();
   assert.equal(client.token, undefined);
+});
+
+test("voice API requests send same-origin session cookies and bearer auth without following redirects", async () => {
+  const {client, requests} = fixture();
+  await client.connect("test-token");
+  await client.preferences();
+
+  assert.deepEqual(requests.map(({url}) => url), [
+    "/api/v1/browser/signaling-ticket",
+    "/api/v1/customers/4/voice-preferences",
+  ]);
+  for (const {init} of requests) {
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.headers.Authorization, "Bearer test-token");
+    assert.equal(init.redirect, "error");
+  }
 });
 
 test("accepted customer call negotiates before trickle ICE and releases media on revoke", async () => {

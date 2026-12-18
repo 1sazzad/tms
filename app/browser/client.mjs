@@ -15,7 +15,7 @@ export class VoiceClient {
     const response = await this.env.fetch(path, {
       method,
       cache: "no-store",
-      credentials: "omit",
+      credentials: "same-origin",
       redirect: "error",
       headers: {
         Authorization: `Bearer ${this.token}`,
